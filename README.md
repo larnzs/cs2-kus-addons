@@ -92,6 +92,97 @@ bash ./docker/update.sh
 
 The maintenance path updates the checkout/plugin payload, rebuilds the image, and runs a one-shot container to update the persistent game volume. It does not launch the game server. The Kubernetes manifest under `docker/kubernetes/` is retained as legacy reference and is not the maintained deployment path. See [Docker deployment notes](docker/README.md).
 
+## Pterodactyl deployment: FragCity Provisioner
+
+This repository also contains a dedicated Pterodactyl/Wings integration for FragCity. It connects the tracked CS2 payload to servers created through the custom modified KitsuneLab/K4ryuu CS2 Go Egg.
+
+**The Provisioner is a post-creation integration, not a server-order or server-creation system.** Pterodactyl (or the upstream billing/provisioning workflow) must already have created the server and completed its installation. FragCity then configures the eligible server so its next normal startup can mount and synchronize the repository-managed CS2 add-ons. The Provisioner does not create Panel server records, allocate ports, create Paymenter orders/invoices, install the CS2 base game, or start a game server.
+
+### Components and responsibilities
+
+| Component | Responsibility |
+| --- | --- |
+| **pterodactyl/sync-addon-payload-host.sh** | Host-side publisher. Fetches and fast-forwards the configured Git branch, validates the checkout, and stages an immutable deployable snapshot of the repository's game/ tree. |
+| **pterodactyl/provision-addon-servers.php** | Host-side Pterodactyl reconciler. Uses the installed Panel's Laravel models to validate the Mount scope, attach the Mount to newly eligible servers, add the startup hook, track registration state, and render per-server custom CFG hostnames. |
+| **pterodactyl/sync-addon-payload-container.sh** | Container-side synchronizer. Runs from the Egg startup command before CS2, validates the server identity and published inventory, then synchronizes the repository-managed game files into that server's own volume. |
+| **pterodactyl/custom-cfg/** and **pterodactyl/custom-cfg-sync.php** | Hostname templates and renderer. The Panel's Server Name is rendered into each server's own custom mode CFGs. |
+| **pterodactyl/server-mount-status.php** | Read-only diagnostic probe for Panel Mount assignment, actual Docker Mount state, startup hook, baseline membership, first-sync state, and stale/orphan inventory. |
+| **pterodactyl/egg-kitsune-lab-c-s2-go--k4ryuu-m-o-d-i-f-i-e-d.json** | Tracked Egg export with the FragCity startup hook added to the existing K4ryuu Go server launch command. |
+
+The full operational runbook, Control Center/dashboard behavior, emergency plugin-conflict toggle, verification steps, and troubleshooting notes are in [pterodactyl/README.md](pterodactyl/README.md).
+
+### End-to-end architecture
+
+1. **GitHub Actions remains the add-on update source of truth.** The existing catalog and manifest workflows update the tracked repository payload on the integration/kus-monorepo branch. Pterodactyl does not run separate per-plugin update logic inside customer containers.
+
+2. **The host publishes a filtered, immutable snapshot.** The payload publisher runs from the host checkout at /opt/fragcity/cs2-kus-addons. It requires the expected branch and a clean Git working tree, fetches from origin, and uses fast-forward-only updates. It stages the deployable game/ tree into a commit-addressed revision, generates a complete file inventory, validates it, and atomically switches CURRENT_COMMIT only after the new revision is complete. The last published revision remains available if fetching or validation fails. The default publisher timer refreshes the snapshot every five minutes and keeps the current revision plus recent historical revisions.
+
+3. **A single read-only Mount exposes only the published payload.** On the host, the default source is /var/lib/pterodactyl/mounts/fragcity-addon-payload. It is mounted in eligible containers at /home/container/egg/fragcity-payload. The Mount must be read-only, not user-mountable, and assigned to exactly one configured Egg and one Node. The mount exposes the filtered snapshot, inventory/commit metadata, the baseline hash registry, a lock, and the container sync script—not the Git checkout, its .git directory, Git credentials, or the host's source tree.
+
+4. **The one-time baseline protects servers that already existed.** During first setup, the installer records the UUIDs that are currently eligible for this exact Egg/Node scope in /var/lib/pterodactyl/fragcity-addon-provisioner/baseline-uuids.txt. This baseline is immutable during normal operation. UUIDs in it are treated as pre-existing and are not automatically retrofitted with a Mount or a startup command by the watcher. If one specifically selected test server should be treated as new, its UUID can be excluded from the initial baseline using the documented installer option. Never delete or recreate the baseline as a routine troubleshooting step.
+
+5. **The watcher reconciles new servers and custom CFGs.** The systemd provisioner timer starts after boot and runs every ten seconds. Each pass first reconciles custom CFG hostnames for every installed, runnable server in the configured Egg/Node scope, including baseline and already-provisioned servers. Separately, automatic Mount/startup provisioning is limited to eligible server UUIDs absent from the one-time baseline and not already fully registered. Incomplete or failed installs, suspended servers, active transfers, and Nodes under maintenance are skipped for a later retry.
+
+6. **A new server receives a Mount and an idempotent startup prefix.** The watcher verifies the Panel server UUID, the server's own volume path, the configured Egg/Node scope, the published revision, and the existing CS2 launch command. It attaches the Mount without detaching unrelated Mount relations and prepends the exact startup hook when it is not already present:
+
+   bash /home/container/egg/fragcity-payload/sync-addon-payload-container.sh &&
+
+   A script path found elsewhere in the saved Startup command is treated as an unsafe/manual-review case rather than duplicated or silently rearranged. The host writes a per-server first-sync state file and a root-owned processed marker.
+
+7. **Container recreation is deliberately narrow.** If the server has an existing stopped Docker container, the Provisioner verifies that its container name matches the Panel UUID, that /home/container maps to the expected server volume, and that the image matches the Panel record. It may then remove that stopped container with docker rm (never docker rm -v), so Wings recreates it with the new Mount on the next Panel start. The server volume and customer game files are preserved. A running container is never stopped or replaced: it is adopted only when its saved startup hook, exact read-only payload Mount, and P_SERVER_UUID all verify; otherwise the watcher defers the server for a later pass.
+
+8. **The Egg runs the synchronizer before starting CS2.** The modified Egg's startup template begins with the sync command above, followed by the existing ./game/cs2.sh launch command. The shell's && behavior is intentional: if identity, registration, Mount, inventory, or synchronization validation fails, the CS2 launch command is not reached. A newly created server that starts before the ten-second watcher has registered it waits up to 90 seconds for its matching first-sync state; if registration does not arrive, startup fails closed rather than launching with a partial payload.
+
+### What gets synchronized into each server
+
+The container synchronizer validates the Panel-provided P_SERVER_UUID, identifies its own /home/container volume, reads the complete published game-file inventory, and compares files using SHA-256. It copies missing or changed repository-managed files into the matching paths under /home/container/game. It also performs stale cleanup for files that were previously recorded as managed but have since disappeared from the repository. Files belonging only to the Steam-installed CS2 runtime and never present in the managed inventory are left alone; this is an overlay, not a replacement of the complete CS2 installation.
+
+The payload includes the repository's game configuration, CounterStrikeSharp plugins and configs, plugins/disabled/, mode-specific assets, platform overlays, map-cycle files, gamemodes_server.txt, and both subscribed_collection_ids.txt and subscribed_file_ids.txt. Both subscribed-ID files are required and validated. The first-sync marker records registration and successful completion of the first full payload sync; **it is not a config-preservation switch**. All repository-managed files—including CFGs and plugin configuration files—continue to be checked and updated on every normal server startup, for new, completed, and legacy volumes. If an operator edits a repository-managed file only inside a customer volume, the next startup can overwrite it with the tracked repository version.
+
+Only these seven exact K4ryuu-owned runtime paths are excluded from publication and synchronization:
+
+- game/csgo/addons/counterstrikesharp/api/**
+- game/csgo/addons/counterstrikesharp/bin/**
+- game/csgo/addons/counterstrikesharp/dotnet/**
+- game/csgo/addons/counterstrikesharp/lang/**
+- game/csgo/addons/metamod/bin/**
+- game/csgo/addons/metamod/counterstrikesharp.vdf
+- game/csgo/addons/metamod/metaplugins.ini
+
+Do not broaden this exclusion list without updating and validating both host publisher and container synchronizer. In particular, plugins/disabled/ is part of the managed payload; it is not excluded.
+
+### Per-server custom CFG hostname rendering
+
+The active custom_*.cfg files are maintained as templates under pterodactyl/custom-cfg/ rather than shipped as static shared CFGs. On each watcher pass, the Provisioner reads the actual Server Name from the Pterodactyl Panel database and renders the templates into that server's UUID-bound volume at game/csgo/cfg/.
+
+The renderer changes only the active hostname directive. It creates a missing CFG from its tracked template, updates the hostname when the Panel Server Name changes, and otherwise leaves the file unchanged. Existing non-hostname directives are preserved. Writes are atomic, file ownership and permissions are preserved, symlinks are refused, and the renderer does not delete files. The rendered hostname includes the server name and the mode's configured emoji. This CFG reconciliation is separate from the game/ payload sync described above.
+
+### Host paths, services, and operating boundaries
+
+| Item | Default |
+| --- | --- |
+| Repository checkout | /opt/fragcity/cs2-kus-addons |
+| Pterodactyl Panel | /var/www/pterodactyl |
+| Server volumes | /var/lib/pterodactyl/volumes |
+| Published payload source | /var/lib/pterodactyl/mounts/fragcity-addon-payload |
+| Container Mount target | /home/container/egg/fragcity-payload |
+| Provisioner state and baseline | /var/lib/pterodactyl/fragcity-addon-provisioner |
+| Provisioner lock | /run/lock/fragcity-addon-provisioner.lock |
+
+The host integration is installed by pterodactyl/install-host-services.sh. It installs the payload-publisher and provisioner service/timer units and initializes the baseline if one does not already exist. By default, the installer does not enable the timers: first publish and test the payload, verify the Mount and a dedicated test server, inspect the baseline, and only then enable automatic operation.
+
+- fragcity-addon-payload-sync.timer: publishes the latest approved payload approximately every five minutes (after its boot delay).
+- fragcity-addon-provision.timer: reconciles new eligible servers and per-server custom CFGs every ten seconds (after its boot delay).
+- fragcity-addon-payload-sync.service and fragcity-addon-provision.service: oneshot jobs invoked by their respective timers.
+
+The PHP Provisioner runs as root on the Panel/Wings host and bootstraps the installed Panel's Laravel application/models. This is intentional because Pterodactyl 1.x does not provide a documented public API for attaching a Mount to an individual server. The integration therefore depends on internal Panel model behavior; re-test the controlled workflow after Panel upgrades, especially major/minor upgrades that change Laravel models or relationships.
+
+The status probe and Control Center are observational/administrative tools, not part of the customer game process. The mount-status probe is read-only and never removes containers or volumes. The Provisioner uses a non-blocking host lock to avoid overlapping runs, validates canonical UUIDs and volume containment, rejects unsafe symlinks, and records per-server outcomes so one server's failure does not silently expand the target scope.
+
+The GitHub Actions checks exercise publisher and container-sync behavior against test data, including inventory validation, the seven exclusions, first-sync registration, SHA-256 verification, idempotency, and stale cleanup. They do not connect to a live Pterodactyl database, real Wings Docker daemon, or production customer volume; the dedicated live test and read-only server verification remain required.
+
+For setup commands, the one-time Panel Mount/Egg configuration, manual test procedure, verification commands, systemd operations, dashboard, emergency plugin-conflict controls, and recovery guidance, follow the [Pterodactyl integration runbook](pterodactyl/README.md).
+
 ## Maintenance and update responsibilities
 
 These commands intentionally have different scopes:
