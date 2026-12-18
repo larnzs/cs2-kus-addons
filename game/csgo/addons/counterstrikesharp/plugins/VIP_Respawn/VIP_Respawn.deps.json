@@ -6,7 +6,7 @@
   "compilationOptions": {},
   "targets": {
     ".NETCoreApp,Version=v10.0": {
-      "VIP_Respawn/2.0.4": {
+      "VIP_Respawn/2.0.5": {
         "dependencies": {
           "CounterStrikeSharp.API": "1.0.376"
         },
@@ -568,7 +568,7 @@
     }
   },
   "libraries": {
-    "VIP_Respawn/2.0.4": {
+    "VIP_Respawn/2.0.5": {
       "type": "project",
       "serviceable": false,
       "sha512": ""
