@@ -611,7 +611,7 @@
       "type": "github_source_build",
       "track": "branch",
       "branch": "main",
-      "version": "825f83202bdb6adb3e982572126c256dce02db05",
+      "version": "788c7fb1c4af7bbf1365f8d3f7c363b23814e72a",
       "depends_on": [
         "CounterStrikeSharp"
       ],
@@ -619,7 +619,7 @@
       "output_file": "Antibait.dll",
       "install_directory": "addons/counterstrikesharp/plugins/disabled/Antibait",
       "installed": true,
-      "source_commit": "825f83202bdb6adb3e982572126c256dce02db05",
+      "source_commit": "788c7fb1c4af7bbf1365f8d3f7c363b23814e72a",
       "source_mappings": [
         {
           "source_path": "lang",
